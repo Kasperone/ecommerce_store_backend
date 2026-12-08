@@ -205,7 +205,7 @@ CREATE TABLE verification_tokens (
 1. **Token expiration**: 24 hours, from `get_expiration_time`.
 2. **One-time use**: a successful verify deletes that token row. A resend deletes every token for that user before inserting the new one.
 3. **Transmission**: the token is only in the email link. Serve the frontend over HTTPS in production (`FRONTEND_URL`).
-4. **Cleanup**: `CRUDVerificationToken.cleanup_expired` in `app/crud/verification_token.py` deletes rows with `expires_at` in the past. Nothing else in this repo calls it. Expired tokens are not removed on a schedule.
+4. **Cleanup**: `is_valid` calls `CRUDVerificationToken.cleanup_expired` (`app/crud/verification_token.py`) when `POST /api/v1/auth/verify-email` presents an expired token. That deletes every verification token whose `expires_at` is already past, and leaves tokens that have not expired. There is no scheduled job.
 5. **Rate limiting**: resend is already `@limiter.limit("3/hour", key_func=get_email_or_ip_key)`. Register is `5/hour`.
 6. **Email privacy**: register and resend share one generic `200` body, so neither endpoint tells you whether the address exists.
 
