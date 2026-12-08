@@ -1,7 +1,8 @@
 # Bruno API collection — Ecommerce Store backend
 
-A [Bruno](https://www.usebruno.com/) collection covering **all `/api/v1` endpoints**, scaffolded from the
+A [Bruno](https://www.usebruno.com/) collection of `/api/v1` requests, scaffolded from the
 FastAPI OpenAPI schema. Collections are plain-text `.bru` files, so this lives in-repo and diffs like code.
+The folder map is the directories on disk. It is not a claim that every current `/api/v1` route has a request.
 
 ## Requirements
 - The **Bruno** desktop app, or the CLI: `npm i -g @usebruno/cli` → `bru run`.
@@ -30,9 +31,15 @@ FastAPI OpenAPI schema. Collections are plain-text `.bru` files, so this lives i
 
 > `login` is **form-encoded** and its `username` field is the **email** (OAuth2 password flow).
 
-## Folder map (mirrors `.claude/notes/research/2026-06-02-api-endpoint-testing-reference.md`)
+## Folder map
 
-| Folder | Endpoints | Folder | Endpoints |
+`01`–`22` are the folders this file already described. `23`–`31` are the
+directories present on disk after that; each blurb is the `.bru` request
+names in that folder (not `folder.bru`), not an OpenAPI diff. The earlier
+research note this map used to cite (`.claude/notes/research/2026-06-02-api-endpoint-testing-reference.md`)
+is not in the repo.
+
+| Folder | Requests | Folder | Requests |
 |---|---|---|---|
 | `01-auth` | login/refresh/sessions/verify/reset | `12-b2b-company` | company profile + team |
 | `02-account` | profile, prefs, GDPR, addresses | `13-admin-dashboard` | KPIs + audit log |
@@ -45,6 +52,11 @@ FastAPI OpenAPI schema. Collections are plain-text `.bru` files, so this lives i
 | `09-coupons` | validate (preview) | `20-admin-reports` | sales/top/category/refunds |
 | `10-payments` | PayU/Stripe + webhooks | `21-admin-staff-settings` | staff + store config |
 | `11-b2b-quotes` | request/accept/PDF | `22-storefront-site` | store-config, newsletter, cookie-consent, contact, CMS pages/blocks |
+| `23-admin-returns` | list, get, approve, reject, receive, refund | `28-admin-translations` | list resource types, list translations, update translation |
+| `24-carts` | sync my cart, recover cart | `29-admin-draft-orders` | create/list/get/update/delete, add/update/remove item, convert |
+| `25-storefront-collections` | list collections, get by slug, wishlist add/list/remove, Google shopping feed | `30-gift-cards` | check gift card, get my store credit |
+| `26-admin-catalog` | collections (CRUD, products, hero), product tags, bulk update, import, export | `31-admin-gift-cards` | list, get, issue, update, adjust |
+| `27-admin-segments` | create/list/get/update/delete, preview saved, preview unsaved | | |
 
 ## Conventions baked in
 - **Path params** appear as `:param` with example values in a `params:path` block.
@@ -66,6 +78,5 @@ bru run "08-orders/Create Order.bru" --env Local
 - Admin / B2B / destructive requests mutate dev data — point `baseUrl` at a throwaway DB if unsure.
 
 ## Regenerate
-Generated from the live schema. After the API changes, re-dump `app.openapi()` and re-run the generator
-(see the top of `.claude/notes/research/2026-06-02-api-endpoint-testing-reference.md`). Re-running preserves a
-local `bruno/.env`.
+Generated from the live schema. After the API changes, re-dump `app.openapi()` and re-run the generator.
+The notes that described that generator are not in this repo. Re-running preserves a local `bruno/.env`.
