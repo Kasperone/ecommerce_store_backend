@@ -125,17 +125,18 @@ class CRUDVerificationToken(CRUDBase[VerificationToken, None, None]):  # pyright
         """
         Delete all expired verification tokens
 
+        ``expires_at`` is a naive UTC timestamp (see ``VerificationToken.is_expired``).
+        Compare against naive UTC so the DELETE matches those rows, including
+        ones already loaded in this session.
+
         Args:
             db: Database session
 
         Returns:
             Number of tokens deleted
         """
-        count = (
-            db.query(VerificationToken)
-            .filter(VerificationToken.expires_at < datetime.now(UTC))
-            .delete()
-        )
+        now = datetime.now(UTC).replace(tzinfo=None)
+        count = db.query(VerificationToken).filter(VerificationToken.expires_at < now).delete()
         db.commit()
         return count
 
@@ -149,6 +150,9 @@ class CRUDVerificationToken(CRUDBase[VerificationToken, None, None]):  # pyright
 
         Returns:
             Tuple of (is_valid, error_message)
+
+        An expired token is deleted, together with every other expired
+        verification token. Tokens that have not expired are left in place.
         """
         db_obj = self.get_by_token(db, token=token)
 
@@ -156,6 +160,9 @@ class CRUDVerificationToken(CRUDBase[VerificationToken, None, None]):  # pyright
             return False, "Invalid verification token"
 
         if db_obj.is_expired:
+            # The verify-email route is the existing check for this table.
+            # Drop every expired row when one is presented; live tokens stay.
+            self.cleanup_expired(db)
             return False, "Verification token has expired"
 
         return True, None
