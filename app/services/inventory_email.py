@@ -1,11 +1,10 @@
 """Low-stock report email (the manual inventory digest).
 
-There is **no scheduler** in this app (no celery/apscheduler/cron — only
-FastAPI in-request ``BackgroundTasks``), so the low-stock digest cannot
-self-schedule. It is fired on demand by ``POST /admin/inventory/low-stock-report/
-email`` and dispatched **best-effort** inside a ``BackgroundTask`` so a Resend
-hiccup never fails the admin's request. An external/OS cron can hit that endpoint
-with an admin token for periodic delivery.
+This digest is not on the in-app maintenance schedule. It is fired on demand by
+``POST /admin/inventory/low-stock-report/email`` and dispatched **best-effort**
+inside a ``BackgroundTask`` so a Resend hiccup never fails the admin's request.
+An external/OS cron can hit that endpoint with an admin token for periodic
+delivery.
 
 The report is a single English email to the **store admin address**
 (``store_config.email`` → ``settings.STORE_EMAIL`` → ``settings.EMAIL_FROM``),

@@ -122,6 +122,12 @@ class Settings(BaseSettings):
     VIES_TIMEOUT_SECONDS: float = 10.0
     VIES_CONFIRMATION_TTL_DAYS: int = 90
 
+    # In-app schedule for the maintenance scripts: abandoned-cart mail (hourly),
+    # net-terms reminders, net-terms auto-charge, and the VIES re-check (daily).
+    # Off by default so a dev server does not send mail, charge a card, or call
+    # VIES. Every process with this on runs the jobs, so enable it on one worker.
+    MAINTENANCE_SCHEDULER_ENABLED: bool = False
+
     # Cloudflare R2
     R2_ACCOUNT_ID: str = ""
     R2_ACCESS_KEY_ID: str = ""

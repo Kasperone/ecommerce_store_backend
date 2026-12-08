@@ -1,4 +1,6 @@
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Response, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,10 +13,29 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.core.config import settings
 from app.core.database import engine
 from app.core.impersonation import ImpersonationWriteGuardMiddleware
+from app.core.maintenance_schedule import (
+    start_maintenance_scheduler,
+    stop_maintenance_scheduler,
+)
 from app.core.rate_limit import limiter
 from app.core.security_headers import SecurityHeadersMiddleware, build_csp
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Run the maintenance schedule for the life of the process, when enabled.
+
+    ``MAINTENANCE_SCHEDULER_ENABLED`` defaults false, so a dev server (and the
+    test client) does not send mail unless the setting is turned on.
+    """
+    task = start_maintenance_scheduler()
+    try:
+        yield
+    finally:
+        await stop_maintenance_scheduler(task)
+
 
 # `/docs`, `/redoc` and `/openapi.json` are mounted only when
 # `settings.api_docs_enabled` (default: off in production). Two reasons, and the
@@ -31,6 +52,7 @@ app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
     description="E-commerce API built with FastAPI",
+    lifespan=lifespan,
     **settings.api_docs_urls,
 )
 

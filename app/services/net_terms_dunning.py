@@ -5,9 +5,10 @@ the printed ``termin płatności`` (``orders.payment_due_at``) passes and the
 merchant hasn't recorded the transfer (``net_terms_paid_at`` still NULL), the
 buyer gets a polite overdue reminder.
 
-Like ``abandoned_cart_email.py`` there is **no scheduler** — an OS-cron entry
-point (``app.scripts.send_net_terms_reminders``) drives this one-shot detection
-pass. Unlike abandoned-cart, these are **transactional** (about an existing
+``app.scripts.send_net_terms_reminders.main`` runs this one-shot detection pass.
+The in-app schedule calls that ``main`` when
+``settings.MAINTENANCE_SCHEDULER_ENABLED`` is true (off by default). Unlike
+abandoned-cart, these are **transactional** (about an existing
 invoice debt, not marketing), so there is no ``marketing_email`` consent gate;
 the feature is instead dark by default behind ``settings.NET_TERMS_DUNNING_ENABLED``.
 

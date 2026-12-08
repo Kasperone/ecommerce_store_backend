@@ -249,7 +249,7 @@ async def email_low_stock_report(
     never fails the request), and returns the resolved recipients + product count.
     Audited (``resource_type="inventory"``, ``action="low_stock_report"``).
 
-    **There is no scheduler** in this app — this is an on-demand digest. An
+    This digest is on demand; it is not one of the in-app maintenance jobs. An
     external/OS cron can hit this endpoint with an admin token for periodic
     delivery.
     """

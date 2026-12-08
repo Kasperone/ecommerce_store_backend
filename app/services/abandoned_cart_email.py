@@ -1,9 +1,9 @@
 """Abandoned-cart recovery emails (the one-shot detection + send pass).
 
-There is **no scheduler** in this app (no celery/apscheduler/cron — only
-FastAPI in-request ``BackgroundTasks``), so detection runs as an on-demand
-entry point driven by external OS cron:
-``python -m app.scripts.send_abandoned_cart_emails`` (see the script module).
+Detection runs from ``python -m app.scripts.send_abandoned_cart_emails``
+(see the script module). The in-app schedule calls that module's ``main`` when
+``settings.MAINTENANCE_SCHEDULER_ENABLED`` is true. The flag is off by default,
+so a dev server does not send this mail.
 
 One localized (EN/PL) email per abandoned cart, to **authenticated users
 only** (guests never reach the backend before order creation — v1 scope), and

@@ -6,8 +6,9 @@ SetupIntent flow), this one-shot pass off-session-charges the vaulted card once 
 net-terms order reaches its due date — instead of waiting for a manual bank
 transfer (which stays the default for every other net-terms company).
 
-No scheduler in this app: an OS-cron entry point
-(``app.scripts.charge_net_terms_orders``) drives it. The off-session charge is
+``app.scripts.charge_net_terms_orders.main`` drives it, including from the
+in-app schedule when ``settings.MAINTENANCE_SCHEDULER_ENABLED`` is true (off
+by default). The off-session charge is
 **synchronous** (``confirm=True``), so success settles the order inline — no
 webhook needed. Payment is tracked ORTHOGONALLY to fulfilment (Program 2): a
 charged order stamps ``net_terms_paid_at`` and NEVER enters the ``PAID`` status.

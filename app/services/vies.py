@@ -6,7 +6,8 @@ the outcome on the ``companies`` row.
 
 **Never called on the checkout path.** Decisions 5 & 6 of the tax plan: the
 VAT-ID is captured on the company record and validated by an *explicit* admin or
-portal action plus a periodic re-check cron. Checkout reads the stored
+portal action plus the periodic re-check in ``app.scripts.recheck_vies``.
+Checkout reads the stored
 ``vies_valid`` + ``vies_confirmed_at`` — so a VIES outage can delay a company's
 onboarding but can never delay or mis-tax a sale.
 
@@ -171,8 +172,8 @@ def validate_company_vat_id(db: Session, company: Company) -> Company:
 def recheck_stale_confirmations(db: Session, *, older_than_days: int | None = None) -> int:
     """Re-validate confirmed companies whose confirmation is getting old.
 
-    The periodic half of U3 (OS-cron driven). It refreshes a confirmation before
-    the freshness window lapses AND catches a company that has *de-registered*
+    The periodic half of U3 (``app.scripts.recheck_vies``). It refreshes a confirmation
+    before the freshness window lapses AND catches a company that has *de-registered*
     since (VIES now answers "not valid" → ``vies_valid`` flips false). A healthy
     no-op when ``VIES_ENABLED`` is off. Commits per company so one bad row doesn't
     lose the batch; a VIES outage on a row records the attempt and moves on.

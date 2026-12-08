@@ -2,10 +2,12 @@
 
     python -m app.scripts.send_net_terms_reminders
 
-There is no scheduler in this app, so OS cron drives detection. Daily is plenty
-(due dates have day granularity), e.g.:
+OS cron can drive detection. Daily is plenty (due dates have day granularity), e.g.:
 
     23 8 * * * cd <backend> && .venv/bin/python -m app.scripts.send_net_terms_reminders
+
+``main`` is also what the in-app schedule calls when
+``MAINTENANCE_SCHEDULER_ENABLED`` is true. That flag is off by default.
 
 Exits 0 always — a disabled feature (``settings.NET_TERMS_DUNNING_ENABLED``
 false) is a healthy no-op, and per-order send failures are handled best-effort
@@ -17,11 +19,12 @@ import logging
 from app.core.database import SessionLocal
 from app.services.net_terms_dunning import send_net_terms_reminders
 
-logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("send_net_terms_reminders")
 
 
 def main() -> None:
+    # No-op once the process already has logging handlers (the app, or a prior run).
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     db = SessionLocal()
     try:
         sent = send_net_terms_reminders(db)
