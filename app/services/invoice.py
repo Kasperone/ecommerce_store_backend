@@ -376,55 +376,129 @@ def _refund_weights_by_rate(
     return weights
 
 
-def compute_correction_breakdown(
-    order: Order, refund: Refund, shipping_vat_rate: int
-) -> list[CorrectionGroup]:
-    """Per-rate before/after breakdown for a faktura korygująca.
+def _naive_utc(value: dt.datetime | None) -> dt.datetime | None:
+    """Strip tzinfo so DB timestamps (naive) and aware values can be ordered."""
+    if value is None:
+        return None
+    if value.tzinfo is not None:
+        return value.astimezone(dt.UTC).replace(tzinfo=None)
+    return value
 
-    The "before" side is literally ``compute_vat_breakdown`` — the same function
-    the original faktura rendered from. That is deliberate and is the whole
-    point: a korygująca is only valid if it reconciles against its faktura, and
-    sharing the function makes agreement structural rather than something two
-    code paths have to remember to do identically. (They did not: this renderer
-    used to decompose the whole document at one flat ``store.vat_rate``, so any
-    refund on a mixed-rate or reverse-charge order printed VAT that never
-    existed on the original.)
+
+def _refund_issued_key(refund: Refund) -> tuple[dt.datetime, int]:
+    return (_naive_utc(refund.created_at) or dt.datetime.min, refund.id or 0)
+
+
+def _issued_before(earlier: Refund, later: Refund) -> bool:
+    """True when ``earlier`` was issued before ``later``.
+
+    An unsaved ``later`` (no id yet) treats every persisted sibling as prior.
+    Equal or missing timestamps fall back to id, which matches insertion order.
+    """
+    if later.id is None:
+        return earlier.id is not None
+    if earlier.id is None:
+        return False
+    earlier_at = _naive_utc(earlier.created_at)
+    later_at = _naive_utc(later.created_at)
+    if earlier_at is not None and later_at is not None and earlier_at != later_at:
+        return earlier_at < later_at
+    return earlier.id < later.id
+
+
+def _prior_refunds(order: Order, refund: Refund) -> list[Refund]:
+    """Refunds issued strictly before ``refund``, oldest first.
+
+    A later faktura korygująca opens from the running total these left.
+    Re-rendering an earlier KOR ignores refunds that came after it, so that
+    document stays stable.
+
+    Reads ``order.refunds`` (eager-loaded by the order fetch, or lazy-loaded
+    while the session that renders the PDF is still open).
+    """
+    prior: list[Refund] = []
+    for other in order.refunds or []:
+        if other is refund or (refund.id is not None and other.id == refund.id):
+            continue
+        if _issued_before(other, refund):
+            prior.append(other)
+    prior.sort(key=_refund_issued_key)
+    return prior
+
+
+def _allocate_refund_shares(
+    before: list[VatGroup], refunded_total: Decimal, weights: dict[int, Decimal]
+) -> dict[int, Decimal]:
+    """Split ``refunded_total`` across baseline rates, never past each gross.
+
+    Preferred weights come from the line picker, or from the baseline itself
+    for an amount-only refund. The last rate that still has room absorbs the
+    rounding remainder. A share that would exceed that rate's gross is capped
+    and the leftover is spread across the other rates that still have room.
+
+    If every preferred weight sits on a rate that is no longer in the baseline
+    (already corrected to zero and dropped), the whole amount is spread across
+    the groups that remain, in proportion to their gross. The parts still sum
+    to ``refunded_total`` whenever the baseline has room for it — which the
+    running-total guard guarantees for a real refund.
+    """
+    rates = [group.rate for group in before if group.gross > 0]
+    room = {group.rate: quantize_money(group.gross) for group in before if group.gross > 0}
+    shares = {rate: ZERO_MONEY for rate in rates}
+    leftover = quantize_money(refunded_total)
+
+    # Each pass either places the leftover or fills at least one rate, so a
+    # pass per rate plus one is the longest this can run.
+    for _ in range(len(rates) + 1):
+        if leftover <= 0 or not rates:
+            break
+        eligible = [rate for rate in rates if room[rate] > 0 and weights.get(rate, ZERO_MONEY) > 0]
+        if eligible:
+            use_weights = {rate: weights[rate] for rate in eligible}
+        else:
+            eligible = [rate for rate in rates if room[rate] > 0]
+            use_weights = {rate: room[rate] for rate in eligible}
+        if not eligible:
+            break
+
+        weight_total = quantize_money(sum(use_weights.values(), ZERO_MONEY))
+        allocated = ZERO_MONEY
+        overflow = ZERO_MONEY
+        for i, rate in enumerate(eligible):
+            if i == len(eligible) - 1:
+                share = quantize_money(leftover - allocated)
+            elif weight_total > 0:
+                share = quantize_money(leftover * use_weights[rate] / weight_total)
+                allocated += share
+            else:
+                share = ZERO_MONEY
+            if share < 0:
+                share = ZERO_MONEY
+            capped = share if share <= room[rate] else room[rate]
+            shares[rate] = quantize_money(shares[rate] + capped)
+            room[rate] = quantize_money(room[rate] - capped)
+            overflow = quantize_money(overflow + (share - capped))
+        leftover = overflow
+    return shares
+
+
+def _correction_from_baseline(
+    order: Order, refund: Refund, shipping_vat_rate: int, before: list[VatGroup]
+) -> list[CorrectionGroup]:
+    """Before/after groups for ``refund`` starting from an explicit baseline.
 
     The refunded amount is allocated across the rate groups by
-    ``_refund_weights_by_rate``, with the last group absorbing the rounding
-    remainder so the parts sum to ``refund.amount`` exactly — the same
-    last-group-absorbs rule ``compute_vat_breakdown`` uses for the order
-    discount.
-
-    Reverse charge needs no special case here: such an order's lines carry
-    ``vat_rate = 0``, so every group decomposes to net == gross with zero VAT,
-    and the correction stays a pure net movement. The *annotation* is the
-    renderer's job.
+    ``_refund_weights_by_rate``, then capped so no rate's After gross goes
+    negative. The last group with room absorbs the rounding remainder, and
+    any amount that does not fit on its preferred rate spills onto the other
+    rates still open. The parts sum to ``refund.amount``.
     """
-    before = compute_vat_breakdown(order, shipping_vat_rate)
     if not before:
         return []
 
     refunded_total = quantize_money(refund.amount)
     weights = _refund_weights_by_rate(order, refund, shipping_vat_rate, before)
-    weight_total = quantize_money(sum(weights.values(), ZERO_MONEY))
-
-    # Iterate the faktura's own group order (rate descending) so the correction
-    # rows line up with the original document row for row.
-    rates = [group.rate for group in before]
-    allocatable = [rate for rate in rates if weights.get(rate, ZERO_MONEY) > 0]
-
-    allocated = ZERO_MONEY
-    refunded_by_rate: dict[int, Decimal] = {}
-    for i, rate in enumerate(allocatable):
-        if i == len(allocatable) - 1:
-            share = refunded_total - allocated
-        elif weight_total > 0:
-            share = quantize_money(refunded_total * weights[rate] / weight_total)
-            allocated += share
-        else:
-            share = ZERO_MONEY
-        refunded_by_rate[rate] = share
+    refunded_by_rate = _allocate_refund_shares(before, refunded_total, weights)
 
     groups: list[CorrectionGroup] = []
     for group in before:
@@ -439,6 +513,43 @@ def compute_correction_breakdown(
             )
         )
     return groups
+
+
+def compute_correction_breakdown(
+    order: Order, refund: Refund, shipping_vat_rate: int
+) -> list[CorrectionGroup]:
+    """Per-rate before/after breakdown for a faktura korygująca.
+
+    The first correction's "before" side is ``compute_vat_breakdown`` — the
+    same function the original faktura rendered from. That is deliberate: a
+    korygująca is only valid if it reconciles against the document it
+    corrects, and sharing the function makes agreement structural. (This
+    renderer used to decompose the whole document at one flat
+    ``store.vat_rate``, so any refund on a mixed-rate or reverse-charge order
+    printed VAT that never existed on the original.)
+
+    A later partial refund does not restart from that original sale. Its
+    baseline is the previous running total: the faktura breakdown after every
+    earlier refund on the order has been applied, in issue order. The second
+    document's Before column is therefore the first document's After column,
+    and After is that balance minus this refund. Each rate's share is capped
+    at the gross still open, so After stays non-negative and the next
+    document does not reopen above the cash left. A picker whose rate was
+    already zeroed spreads this refund across the groups that remain.
+
+    Reverse charge needs no special case here: such an order's lines carry
+    ``vat_rate = 0``, so every group decomposes to net == gross with zero VAT,
+    and the correction stays a pure net movement. The *annotation* is the
+    renderer's job.
+    """
+    before = compute_vat_breakdown(order, shipping_vat_rate)
+    for prior in _prior_refunds(order, refund):
+        before = [
+            group.after
+            for group in _correction_from_baseline(order, prior, shipping_vat_rate, before)
+            if group.after.gross > 0
+        ]
+    return _correction_from_baseline(order, refund, shipping_vat_rate, before)
 
 
 def derive_proforma_number(order: Order) -> str:
@@ -842,12 +953,13 @@ def build_corrective_invoice_pdf(
 ) -> bytes:
     """Render a one-page faktura korygująca PDF and return its bytes.
 
-    Pure — reads only its arguments (``refund`` + eager-loaded
-    ``order.items``/``order.user``, ``store``, the resolved KOR number/date, and
-    the original faktura's number + issue date) — no DB access, so it is
-    unit-testable in isolation. ``render_corrective_invoice_pdf`` is the
-    DB-aware orchestrator that looks up the KOR registry and the original
-    ``invoices`` row before calling this.
+    Reads only its arguments: ``refund`` (and its line picker), the order
+    (items, buyer, and ``order.refunds``, so a later partial opens from the
+    previous running total), ``store``, and the resolved KOR / original
+    faktura references. No explicit queries — those relationships must already
+    be loaded, or the session that loaded the order must still be open.
+    ``render_corrective_invoice_pdf`` is the DB-aware orchestrator that looks
+    up the KOR registry and the original ``invoices`` row before calling this.
 
     Layout (mirrors a real PL faktura korygująca):
 
@@ -860,7 +972,9 @@ def build_corrective_invoice_pdf(
       else the order's lines.
     - **Before / After / Difference** columns, broken down **per VAT rate**
       (23 / 8 / 5 / 0) from ``compute_correction_breakdown``, plus the gross
-      total row. The difference column is the legal "wartość korekty".
+      total row. The first refund's Before is the original sale; a later
+      partial opens from the previous running total. The difference column
+      is the legal "wartość korekty" for this refund only.
     - The reverse-charge annotation, when the order was reverse-charged.
     """
     _ensure_fonts_registered()
@@ -1007,13 +1121,20 @@ def build_corrective_invoice_pdf(
     )
 
     # Before / After / Difference totals (the legal "wartość korekty" block),
-    # broken down PER VAT RATE from the same helper the original faktura used —
-    # see ``compute_correction_breakdown`` for why sharing it is the point.
-    original_gross = quantize_money(order.total)
-    refunded_gross = quantize_money(refund.amount)
-    after_gross = quantize_money(original_gross - refunded_gross)
-    diff_gross = quantize_money(after_gross - original_gross)
+    # broken down PER VAT RATE. The total row is the sum of those groups so it
+    # cannot drift from them: a later partial refund opens from the previous
+    # running total, not from ``order.total`` again.
     correction = compute_correction_breakdown(order, refund, store.vat_rate)
+    if correction:
+        before_gross = quantize_money(sum((group.before.gross for group in correction), ZERO_MONEY))
+        after_gross = quantize_money(sum((group.after.gross for group in correction), ZERO_MONEY))
+    else:
+        prior_refunded = quantize_money(
+            sum((prior.amount for prior in _prior_refunds(order, refund)), ZERO_MONEY)
+        )
+        before_gross = quantize_money(quantize_money(order.total) - prior_refunded)
+        after_gross = quantize_money(before_gross - quantize_money(refund.amount))
+    diff_gross = quantize_money(after_gross - before_gross)
 
     totals_rows: list[list[str]] = [
         ["", labels["before_correction"], labels["after_correction"], labels["difference"]],
@@ -1037,7 +1158,7 @@ def build_corrective_invoice_pdf(
                 ]
             )
     totals_rows.append(
-        [labels["total_due"], money(original_gross), money(after_gross), money(diff_gross)]
+        [labels["total_due"], money(before_gross), money(after_gross), money(diff_gross)]
     )
     last = len(totals_rows) - 1
     totals_tbl = Table(

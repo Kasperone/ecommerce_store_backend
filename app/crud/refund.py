@@ -22,10 +22,10 @@ After the refund row exists, a faktura korygująca (KOR) is **always** issued in
 the same transaction when the original order has a faktura: rollback reclaims
 the gap-free KOR number alongside the refund.
 
-D6 caveat (v2): the KOR PDF renderer still shows ``order.total → after this
-refund`` in its Before/After/Difference table, NOT ``previous-running-total →
-after this refund``. Legally a small nuance for partial refunds; flagged as a
-v3 TODO in ``app/services/invoice.py``.
+Each partial refund's KOR shows ``previous-running-total → after this refund``
+in its Before/After/Difference table (see ``compute_correction_breakdown``).
+The first refund's Before is the original faktura; a later partial opens from
+the balance the earlier refunds left.
 """
 
 from __future__ import annotations
