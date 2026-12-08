@@ -291,8 +291,9 @@ class ProductResponse(ProductBase, TimestampSchema):
     # per-request ONLY when the caller is an active company member whose active
     # price list has a **product-grain** entry for this product; None for everyone
     # else (anonymous, non-B2B, or a product with no entry). Additive — catalog
-    # reads for non-B2B callers are byte-for-byte unchanged. Variant-grain
-    # negotiated prices still apply at checkout but are not surfaced here (MVP).
+    # reads for non-B2B callers keep these null. Variant-grain prices, and the
+    # product-grain fallback checkout applies when a variant has no entry of its
+    # own, are on each variant of the detail payload (``ProductVariantPublic``).
     b2b_price_usd: float | None = None
     b2b_price_pln: float | None = None
     b2b_price_eur: float | None = None

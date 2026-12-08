@@ -8,7 +8,8 @@ Covers:
   whose company has an active price list is priced from the list; a product with
   no entry falls back to catalog; a guest always gets catalog.
 - Storefront display: a company member sees ``b2b_price_*`` on the product
-  detail; an anonymous caller sees ``null``.
+  detail; an anonymous caller sees ``null``. Variant-grain prices (and the
+  product-grain fallback) are on each variant, matching checkout.
 """
 
 from __future__ import annotations
@@ -213,3 +214,120 @@ async def test_storefront_detail_shows_b2b_price(
     anon = await client.get("/api/v1/products/slug/widget-b2b")
     assert anon.status_code == 200
     assert anon.json()["b2b_price_usd"] is None
+
+
+def _add_color_variants(db: Session, product):
+    """Author a one-option (Red|Blue) matrix. Returns the two variants by title."""
+    from app.crud import product_variant as crud_product_variant
+    from app.schemas.product_variant import ProductOptionsMatrixUpdate
+
+    matrix = ProductOptionsMatrixUpdate.model_validate(
+        {
+            "options": [
+                {
+                    "name": "Color",
+                    "position": 0,
+                    "values": [
+                        {"value": "Red", "position": 0},
+                        {"value": "Blue", "position": 1},
+                    ],
+                }
+            ],
+            "variants": [
+                {
+                    "option_values": ["Red"],
+                    "sku": f"B2B-RED-{product.id}",
+                    "price_usd": 25.0,
+                    "initial_stock": 10,
+                    "position": 0,
+                },
+                {
+                    "option_values": ["Blue"],
+                    "sku": f"B2B-BLUE-{product.id}",
+                    "initial_stock": 10,
+                    "position": 1,
+                },
+            ],
+        }
+    )
+    crud_product_variant.apply_matrix(db, product=product, matrix=matrix)
+    db.commit()
+    db.refresh(product)
+    by_title = {
+        variant.title: variant
+        for variant in crud_product_variant.get_for_product(db, product_id=product.id)
+    }
+    return by_title["Red"], by_title["Blue"]
+
+
+def _variant_order_body(product_id: int, variant_id: int, *, shipping_method_id: int) -> dict:
+    body = _order_body(product_id, shipping_method_id=shipping_method_id)
+    body["items"][0]["variant_id"] = variant_id
+    return body
+
+
+async def test_storefront_detail_returns_variant_b2b_prices_checkout_uses(
+    client, user_factory, product_factory, company_factory, db_session, test_shipping_method_id
+):
+    """Variant prices on the product payload are the prices checkout charges.
+
+    Red has its own USD entry, so it wins over the product-grain price and does
+    not inherit the product-grain PLN (a missing currency stays null — checkout
+    keeps the catalog price for that currency). Blue has no variant entry, so
+    it shows the product-grain fallback checkout would charge.
+    """
+    buyer = user_factory(email="pl-var-view@example.com")
+    product = product_factory(stock=0, price_usd=19.99, price_pln=79.99, slug="widget-b2b-var")
+    red, blue = _add_color_variants(db_session, product)
+    pl = crud_price_list.create(db_session, obj_in=PriceListCreate(name="Variant Wholesale"))
+    crud_price_list.add_entry(
+        db_session,
+        price_list_id=pl.id,
+        obj_in=PriceListEntryCreate(product_id=product.id, price_usd=8.0, price_pln=32.0),
+    )
+    crud_price_list.add_entry(
+        db_session,
+        price_list_id=pl.id,
+        obj_in=PriceListEntryCreate(product_id=product.id, variant_id=red.id, price_usd=4.0),
+    )
+    db_session.commit()
+    company_factory(name="Acme Variants", primary_user_id=buyer.id, price_list_id=pl.id)
+
+    as_member = await client.get("/api/v1/products/slug/widget-b2b-var", headers=_headers(buyer))
+    assert as_member.status_code == 200, as_member.text
+    body = as_member.json()
+    assert body["b2b_price_usd"] == 8.0
+    assert body["b2b_price_pln"] == 32.0
+    assert body["b2b_price_eur"] is None
+    variants = {variant["title"]: variant for variant in body["variants"]}
+    assert variants["Red"]["b2b_price_usd"] == 4.0
+    assert variants["Red"]["b2b_price_pln"] is None
+    assert variants["Red"]["b2b_price_eur"] is None
+    assert variants["Blue"]["b2b_price_usd"] == 8.0
+    assert variants["Blue"]["b2b_price_pln"] == 32.0
+    assert variants["Blue"]["b2b_price_eur"] is None
+
+    anon = await client.get("/api/v1/products/slug/widget-b2b-var")
+    assert anon.status_code == 200
+    anon_body = anon.json()
+    assert anon_body["b2b_price_usd"] is None
+    anon_variants = {variant["title"]: variant for variant in anon_body["variants"]}
+    assert anon_variants["Red"]["b2b_price_usd"] is None
+    assert anon_variants["Blue"]["b2b_price_usd"] is None
+    assert anon_variants["Blue"]["b2b_price_pln"] is None
+
+    red_order = await client.post(
+        "/api/v1/orders/",
+        json=_variant_order_body(product.id, red.id, shipping_method_id=test_shipping_method_id),
+        headers=_headers(buyer),
+    )
+    assert red_order.status_code == 201, red_order.text
+    assert red_order.json()["items"][0]["unit_price"] == variants["Red"]["b2b_price_usd"]
+
+    blue_order = await client.post(
+        "/api/v1/orders/",
+        json=_variant_order_body(product.id, blue.id, shipping_method_id=test_shipping_method_id),
+        headers=_headers(buyer),
+    )
+    assert blue_order.status_code == 201, blue_order.text
+    assert blue_order.json()["items"][0]["unit_price"] == variants["Blue"]["b2b_price_usd"]
