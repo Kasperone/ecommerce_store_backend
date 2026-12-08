@@ -211,6 +211,68 @@ def test_reverse_charge_correction_has_no_vat(db_session, user_factory, product_
     assert group.diff_net == D("-100.00")
 
 
+def test_second_partial_refund_starts_from_previous_running_total(
+    db_session, user_factory, product_factory
+):
+    """A later partial refund opens from the balance the earlier one left.
+
+    The first corrective invoice still reconciles to the original faktura
+    (Before = order total). The second must not restart there: its Before
+    column is the previous running total, and After is that balance minus
+    this refund. The PDF total row is the sum of these groups, so a Before
+    of ``order.total`` here is the bug — it reprints the original sale and
+    overstates what remains (100 → 75 instead of 60 → 35).
+    """
+    user = user_factory()
+    product = product_factory()
+    order = _order(db_session, user, product, ("100.00", 1, 23))
+    first = _refund(db_session, order, "40.00")
+    second = _refund(db_session, order, "25.00")
+    db_session.expire(order, ["refunds"])
+
+    first_correction = compute_correction_breakdown(order, first, 23)
+    assert len(first_correction) == 1
+    assert first_correction[0].before.gross == D("100.00")
+    assert first_correction[0].after.gross == D("60.00")
+    assert first_correction[0].diff_gross == D("-40.00")
+
+    second_correction = compute_correction_breakdown(order, second, 23)
+    assert len(second_correction) == 1
+    group = second_correction[0]
+    assert group.before.gross == D("60.00")
+    assert group.after.gross == D("35.00")
+    assert group.diff_gross == D("-25.00")
+    # VAT continuity: the second document's Before is the first document's After,
+    # not a fresh decomposition of the original sale.
+    assert group.before.net == first_correction[0].after.net
+    assert group.before.vat == first_correction[0].after.vat
+
+
+def test_second_partial_refund_does_not_reopen_a_corrected_rate(
+    db_session, user_factory, product_factory
+):
+    """A rate a prior refund already zeroed stays out of the next correction.
+
+    The second, amount-only refund is spread across what remains. Restarting
+    Before from the original faktura would put part of it back onto the 5%
+    rate the first refund corrected in full.
+    """
+    user = user_factory()
+    product = product_factory()
+    order = _order(db_session, user, product, ("123.00", 1, 23), ("105.00", 1, 5))
+    reduced = next(item for item in order.items if item.vat_rate == 5)
+    _refund(db_session, order, "105.00", picked=[(reduced, 1)])
+    second = _refund(db_session, order, "23.00")
+    db_session.expire(order, ["refunds"])
+
+    by_rate = {group.rate: group for group in compute_correction_breakdown(order, second, 23)}
+
+    assert set(by_rate) == {23}
+    assert by_rate[23].before.gross == D("123.00")
+    assert by_rate[23].after.gross == D("100.00")
+    assert by_rate[23].diff_gross == D("-23.00")
+
+
 def test_shipping_joins_the_standard_rate_group(db_session, user_factory, product_factory):
     """Delivery is a standard-rate service in PL, so it lands in the store-rate
     group — and the correction has to account for it or the columns won't
