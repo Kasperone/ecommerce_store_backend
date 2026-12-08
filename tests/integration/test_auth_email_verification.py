@@ -6,7 +6,8 @@ Contract:
 - Already-verified user with a still-live token → 200 short-circuit,
   no welcome email re-sent.
 - Replaying a consumed token → 400 (row was deleted).
-- Expired token → 400.
+- Expired token → 400, and every expired token is removed while live
+  tokens stay.
 """
 
 from datetime import UTC, datetime, timedelta
@@ -98,6 +99,48 @@ async def test_verify_email_rejects_expired_token_with_400(
 
     db_session.refresh(user)
     assert user.is_verified is False
+
+
+async def test_verify_email_removes_expired_tokens_and_keeps_live_ones(
+    client, db_session, reset_limiter, user_factory
+):
+    """An expired link sweeps every expired verification token.
+
+    The same account can still hold a live token, and that row stays.
+    Another account's expired token is removed too. Neither account is
+    verified.
+    """
+    user = user_factory(email="cleanup-owner@example.com", is_verified=False)
+    other = user_factory(email="cleanup-other@example.com", is_verified=False)
+
+    expired = verification_token.create_for_user(db_session, user_id=user.id)
+    still_live = verification_token.create_for_user(db_session, user_id=user.id)
+    other_expired = verification_token.create_for_user(db_session, user_id=other.id)
+
+    expired.expires_at = datetime.now(UTC) - timedelta(hours=1)
+    other_expired.expires_at = datetime.now(UTC) - timedelta(days=1)
+    db_session.add_all([expired, other_expired])
+    db_session.commit()
+
+    expired_token = expired.token
+    live_token = still_live.token
+    other_token = other_expired.token
+
+    response = await client.post(VERIFY_PATH, json={"token": expired_token})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Verification token has expired"
+
+    db_session.expire_all()
+    assert verification_token.get_by_token(db_session, token=expired_token) is None
+    assert verification_token.get_by_token(db_session, token=other_token) is None
+    kept = verification_token.get_by_token(db_session, token=live_token)
+    assert kept is not None
+    assert kept.user_id == user.id
+
+    db_session.refresh(user)
+    db_session.refresh(other)
+    assert user.is_verified is False
+    assert other.is_verified is False
 
 
 async def test_verify_email_rejects_unknown_token_with_400(client, reset_limiter):
