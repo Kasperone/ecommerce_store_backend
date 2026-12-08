@@ -426,40 +426,79 @@ def _prior_refunds(order: Order, refund: Refund) -> list[Refund]:
     return prior
 
 
+def _allocate_refund_shares(
+    before: list[VatGroup], refunded_total: Decimal, weights: dict[int, Decimal]
+) -> dict[int, Decimal]:
+    """Split ``refunded_total`` across baseline rates, never past each gross.
+
+    Preferred weights come from the line picker, or from the baseline itself
+    for an amount-only refund. The last rate that still has room absorbs the
+    rounding remainder. A share that would exceed that rate's gross is capped
+    and the leftover is spread across the other rates that still have room.
+
+    If every preferred weight sits on a rate that is no longer in the baseline
+    (already corrected to zero and dropped), the whole amount is spread across
+    the groups that remain, in proportion to their gross. The parts still sum
+    to ``refunded_total`` whenever the baseline has room for it — which the
+    running-total guard guarantees for a real refund.
+    """
+    rates = [group.rate for group in before if group.gross > 0]
+    room = {group.rate: quantize_money(group.gross) for group in before if group.gross > 0}
+    shares = {rate: ZERO_MONEY for rate in rates}
+    leftover = quantize_money(refunded_total)
+
+    # Each pass either places the leftover or fills at least one rate, so a
+    # pass per rate plus one is the longest this can run.
+    for _ in range(len(rates) + 1):
+        if leftover <= 0 or not rates:
+            break
+        eligible = [rate for rate in rates if room[rate] > 0 and weights.get(rate, ZERO_MONEY) > 0]
+        if eligible:
+            use_weights = {rate: weights[rate] for rate in eligible}
+        else:
+            eligible = [rate for rate in rates if room[rate] > 0]
+            use_weights = {rate: room[rate] for rate in eligible}
+        if not eligible:
+            break
+
+        weight_total = quantize_money(sum(use_weights.values(), ZERO_MONEY))
+        allocated = ZERO_MONEY
+        overflow = ZERO_MONEY
+        for i, rate in enumerate(eligible):
+            if i == len(eligible) - 1:
+                share = quantize_money(leftover - allocated)
+            elif weight_total > 0:
+                share = quantize_money(leftover * use_weights[rate] / weight_total)
+                allocated += share
+            else:
+                share = ZERO_MONEY
+            if share < 0:
+                share = ZERO_MONEY
+            capped = share if share <= room[rate] else room[rate]
+            shares[rate] = quantize_money(shares[rate] + capped)
+            room[rate] = quantize_money(room[rate] - capped)
+            overflow = quantize_money(overflow + (share - capped))
+        leftover = overflow
+    return shares
+
+
 def _correction_from_baseline(
     order: Order, refund: Refund, shipping_vat_rate: int, before: list[VatGroup]
 ) -> list[CorrectionGroup]:
     """Before/after groups for ``refund`` starting from an explicit baseline.
 
     The refunded amount is allocated across the rate groups by
-    ``_refund_weights_by_rate``, with the last group absorbing the rounding
-    remainder so the parts sum to ``refund.amount`` exactly — the same
-    last-group-absorbs rule ``compute_vat_breakdown`` uses for the order
-    discount.
+    ``_refund_weights_by_rate``, then capped so no rate's After gross goes
+    negative. The last group with room absorbs the rounding remainder, and
+    any amount that does not fit on its preferred rate spills onto the other
+    rates still open. The parts sum to ``refund.amount``.
     """
     if not before:
         return []
 
     refunded_total = quantize_money(refund.amount)
     weights = _refund_weights_by_rate(order, refund, shipping_vat_rate, before)
-    weight_total = quantize_money(sum(weights.values(), ZERO_MONEY))
-
-    # Keep the baseline's group order (rate descending on the original faktura)
-    # so the correction rows line up with the document they correct.
-    rates = [group.rate for group in before]
-    allocatable = [rate for rate in rates if weights.get(rate, ZERO_MONEY) > 0]
-
-    allocated = ZERO_MONEY
-    refunded_by_rate: dict[int, Decimal] = {}
-    for i, rate in enumerate(allocatable):
-        if i == len(allocatable) - 1:
-            share = refunded_total - allocated
-        elif weight_total > 0:
-            share = quantize_money(refunded_total * weights[rate] / weight_total)
-            allocated += share
-        else:
-            share = ZERO_MONEY
-        refunded_by_rate[rate] = share
+    refunded_by_rate = _allocate_refund_shares(before, refunded_total, weights)
 
     groups: list[CorrectionGroup] = []
     for group in before:
@@ -493,7 +532,10 @@ def compute_correction_breakdown(
     baseline is the previous running total: the faktura breakdown after every
     earlier refund on the order has been applied, in issue order. The second
     document's Before column is therefore the first document's After column,
-    and After is that balance minus this refund.
+    and After is that balance minus this refund. Each rate's share is capped
+    at the gross still open, so After stays non-negative and the next
+    document does not reopen above the cash left. A picker whose rate was
+    already zeroed spreads this refund across the groups that remain.
 
     Reverse charge needs no special case here: such an order's lines carry
     ``vat_rate = 0``, so every group decomposes to net == gross with zero VAT,

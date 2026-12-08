@@ -248,6 +248,76 @@ def test_second_partial_refund_starts_from_previous_running_total(
     assert group.before.vat == first_correction[0].after.vat
 
 
+def test_line_refund_after_goodwill_does_not_drive_a_rate_negative(
+    db_session, user_factory, product_factory
+):
+    """A picked line cannot pull a rate below the gross still open on it.
+
+    Goodwill of 40.00 on two equal 100.00 groups leaves 80.00 at each rate.
+    Returning the 23% line for 100.00 used to set that After to -20.00. The
+    excess has to move onto the rate that still has gross. Dropping the
+    negative group then made a final 60.00 refund open at 80.00 → 20.00
+    instead of the cash actually left, 60.00 → 0.00.
+    """
+    user = user_factory()
+    product = product_factory()
+    order = _order(db_session, user, product, ("100.00", 1, 23), ("100.00", 1, 5))
+    _refund(db_session, order, "40.00")
+    line_23 = next(item for item in order.items if item.vat_rate == 23)
+    line_refund = _refund(db_session, order, "100.00", picked=[(line_23, 1)])
+    db_session.expire(order, ["refunds"])
+
+    by_rate = {group.rate: group for group in compute_correction_breakdown(order, line_refund, 23)}
+
+    assert by_rate[23].before.gross == D("80.00")
+    assert by_rate[23].after.gross == D("0.00")
+    assert by_rate[23].diff_gross == D("-80.00")
+    assert by_rate[5].before.gross == D("80.00")
+    assert by_rate[5].after.gross == D("60.00")
+    assert by_rate[5].diff_gross == D("-20.00")
+    assert sum(-group.diff_gross for group in by_rate.values()) == D("100.00")
+    assert all(group.after.gross >= 0 for group in by_rate.values())
+
+    final = _refund(db_session, order, "60.00")
+    db_session.expire(order, ["refunds"])
+    final_groups = compute_correction_breakdown(order, final, 23)
+
+    assert sum(group.before.gross for group in final_groups) == D("60.00")
+    assert sum(group.after.gross for group in final_groups) == D("0.00")
+    assert sum(-group.diff_gross for group in final_groups) == D("60.00")
+    assert all(group.after.gross >= 0 for group in final_groups)
+
+
+def test_refund_of_an_already_removed_rate_spreads_over_what_remains(
+    db_session, user_factory, product_factory
+):
+    """A picker that only names a rate already at zero still moves the money.
+
+    The weight lands on a rate that is no longer in the baseline, so the
+    allocation set used to be empty and the difference stayed 0.00. The
+    amount is spread across the groups still open.
+    """
+    user = user_factory()
+    product = product_factory()
+    order = _order(db_session, user, product, ("100.00", 1, 23), ("100.00", 1, 8), ("50.00", 1, 5))
+    reduced = next(item for item in order.items if item.vat_rate == 5)
+    _refund(db_session, order, "50.00", picked=[(reduced, 1)])
+    second = _refund(db_session, order, "30.00", picked=[(reduced, 1)])
+    db_session.expire(order, ["refunds"])
+
+    by_rate = {group.rate: group for group in compute_correction_breakdown(order, second, 23)}
+
+    assert set(by_rate) == {23, 8}
+    assert by_rate[23].before.gross == D("100.00")
+    assert by_rate[23].after.gross == D("85.00")
+    assert by_rate[23].diff_gross == D("-15.00")
+    assert by_rate[8].before.gross == D("100.00")
+    assert by_rate[8].after.gross == D("85.00")
+    assert by_rate[8].diff_gross == D("-15.00")
+    assert sum(-group.diff_gross for group in by_rate.values()) == D("30.00")
+    assert all(group.after.gross >= 0 for group in by_rate.values())
+
+
 def test_second_partial_refund_does_not_reopen_a_corrected_rate(
     db_session, user_factory, product_factory
 ):
