@@ -74,6 +74,13 @@ class ProductVariantPublic(BaseSchema):
     stock: int
     in_stock: bool
     option_value_ids: list[int] = Field(default_factory=list)
+    # Negotiated price checkout charges for this variant, per currency.
+    # Variant-grain entry wins; otherwise the product-grain entry. None for a
+    # currency the winning entry does not set (checkout keeps the catalog price),
+    # and None for guests / non-B2B callers. Additive.
+    b2b_price_usd: float | None = None
+    b2b_price_pln: float | None = None
+    b2b_price_eur: float | None = None
 
 
 class ProductVariantUpdate(BaseSchema):

@@ -222,6 +222,7 @@ class Product(BaseModel):
     # ``app.services.b2b_pricing.annotate_products_for_user`` when the caller is an
     # active company member whose price list has a product-grain entry for this
     # product. Surfaced by ``ProductResponse`` via ``from_attributes``.
+    # Variant-grain prices are stamped on each ``ProductVariant`` instead.
     b2b_price_usd: ClassVar[Decimal | None] = None
     b2b_price_pln: ClassVar[Decimal | None] = None
     b2b_price_eur: ClassVar[Decimal | None] = None

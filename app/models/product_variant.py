@@ -18,7 +18,7 @@ discipline as ``Product.stock``).
 """
 
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from sqlalchemy import (
     Boolean,
@@ -171,6 +171,16 @@ class ProductVariant(BaseModel):
     option_values: Mapped[list["ProductOptionValue"]] = relationship(
         "ProductOptionValue", secondary=product_variant_option_values
     )
+
+    # Transient (NON-mapped) B2B negotiated prices. ``ClassVar`` so SQLAlchemy's
+    # declarative mapper disregards them (they are not columns); the class-level
+    # ``None`` default means an un-stamped instance reads ``None`` via getattr.
+    # Stamped per-request by ``annotate_products_for_user`` with the price
+    # checkout's ``price_for`` would use for this variant (variant-grain wins,
+    # else the product-grain entry). Surfaced by ``ProductVariantPublic``.
+    b2b_price_usd: ClassVar[Decimal | None] = None
+    b2b_price_pln: ClassVar[Decimal | None] = None
+    b2b_price_eur: ClassVar[Decimal | None] = None
 
     def __repr__(self) -> str:
         return f"<ProductVariant product#{self.product_id} {self.title!r}>"

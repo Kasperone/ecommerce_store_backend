@@ -3,7 +3,7 @@
 The single choke point that answers: "for this authenticated user, what
 negotiated prices apply?" Both the money-path (checkout, ``create_with_items``)
 and the storefront display path (product reads) go through
-``resolve_active_entry_map`` so they can never diverge.
+``resolve_active_entry_map`` and ``price_for`` so they can never diverge.
 
 A user gets negotiated pricing iff: they have an **active** company membership
 (``crud_company_user.get_active_membership``), their company has a
@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app import crud
 from app.models.price_list import PriceListEntry
 from app.models.product import Product
+from app.models.product_variant import ProductVariant
 
 
 def resolve_active_entry_map(
@@ -48,27 +49,59 @@ def resolve_active_entry_map(
     return crud.price_list.resolve_entry_map(db, price_list_id=price_list_id)
 
 
+def _stamp_negotiated_prices(
+    target: Product | ProductVariant,
+    entry_map: dict[tuple[int, int | None], PriceListEntry] | None,
+    *,
+    product_id: int,
+    variant_id: int | None,
+) -> None:
+    """Write the three currency prices ``price_for`` would charge for this grain.
+
+    Always writes, including ``None``, so a stamp from an earlier call on the
+    same ORM instance (a session reused across requests) cannot leak. ``None``
+    for a currency means checkout keeps the catalog price in that currency.
+    A variant uses the same grain precedence as checkout: its own entry wins,
+    otherwise the product-grain entry. A variant entry that lacks a currency
+    does not fall through to the product entry for that currency.
+    """
+    if entry_map is None:
+        usd = pln = eur = None
+    else:
+        usd = crud.price_list.price_for(
+            entry_map, product_id=product_id, variant_id=variant_id, currency="USD"
+        )
+        pln = crud.price_list.price_for(
+            entry_map, product_id=product_id, variant_id=variant_id, currency="PLN"
+        )
+        eur = crud.price_list.price_for(
+            entry_map, product_id=product_id, variant_id=variant_id, currency="EUR"
+        )
+    # Shadow the ClassVar transient in the instance __dict__ (getattr /
+    # Pydantic from_attributes read it there first). Writing __dict__ keeps
+    # both linters happy — direct assignment trips pyright's assign-to-
+    # classvar check, and setattr with a literal name trips ruff B010.
+    target.__dict__["b2b_price_usd"] = usd
+    target.__dict__["b2b_price_pln"] = pln
+    target.__dict__["b2b_price_eur"] = eur
+
+
 def annotate_products_for_user(
     db: Session, *, products: Iterable[Product], user_id: int | None
 ) -> None:
-    """Set ``b2b_price_usd/pln/eur`` on each product for a B2B caller (in place).
+    """Set ``b2b_price_usd/pln/eur`` on each product and its variants (in place).
 
-    Reads the caller's active price list once and stamps each product's
-    **product-grain** negotiated price (the three currency values) onto transient
-    attributes the ``ProductResponse`` surfaces. For guests / non-B2B callers /
-    products with no product-grain entry, the three fields are explicitly set to
-    ``None`` — the helper ALWAYS writes so a stamp from a prior call on the same
-    ORM instance (possible when a session is reused across requests) can never
-    leak. Variant-grain entries are intentionally not surfaced here — they still
-    apply at checkout.
+    Reads the caller's active price list once. The product fields are the
+    **product-grain** negotiated prices (``ProductResponse``). Each variant is
+    stamped with the price checkout would charge for that variant
+    (variant-grain wins, else product-grain), which ``ProductVariantPublic``
+    surfaces on the detail payload. Guests and non-B2B callers are stamped
+    ``None``. A currency checkout would leave at the catalog price is ``None``.
     """
     entry_map = resolve_active_entry_map(db, user_id=user_id)
     for product in products:
-        entry = entry_map.get((product.id, None)) if entry_map else None
-        # Shadow the ClassVar transient in the instance __dict__ (getattr /
-        # Pydantic from_attributes read it there first). Writing __dict__ keeps
-        # both linters happy — direct assignment trips pyright's assign-to-
-        # classvar check, and setattr with a literal name trips ruff B010.
-        product.__dict__["b2b_price_usd"] = entry.price_usd if entry else None
-        product.__dict__["b2b_price_pln"] = entry.price_pln if entry else None
-        product.__dict__["b2b_price_eur"] = entry.price_eur if entry else None
+        _stamp_negotiated_prices(product, entry_map, product_id=product.id, variant_id=None)
+        for variant in product.variants:
+            _stamp_negotiated_prices(
+                variant, entry_map, product_id=product.id, variant_id=variant.id
+            )
